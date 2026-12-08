@@ -1,237 +1,97 @@
-import hashlib
-import json
 import sys
-import urllib.request
-import zipfile
 from pathlib import Path
-import csv
-import tempfile
-
 
 import duckdb
 
-DATA_DIR = Path("data/raw")
-RAW_DIR = DATA_DIR / "hodge_alwen_1"
-ARCHIVE = DATA_DIR / "hodge_alwen_1.zip"
-
-DATA_URL = (
-    "https://huggingface.co/datasets/nimanyuj/"
-    "xrd-etl-data/resolve/main/hodge_alwen_1.zip"
-)
-
-EXPECTED_SHA256 = (
-    "39fd40e1bd6103e6a0c7f2c1ec3f8c1895fb423277e46a1258922660d5f3dd98"
-)
-
-MAX_PATTERNS = 169
-
-def parse_json_string(value):
-    """Convert JSON stored as a string into a Python dictionary."""
-    if value is None:
-        return {}
-
-    if isinstance(value, dict):
-        return value
-
-    return json.loads(value)
-
-def sha256sum(path):
-    digest = hashlib.sha256()
-
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-
-    return digest.hexdigest()
+from mseml.etl_staging import main as build_staging
 
 
-def ensure_raw_data():
-    if RAW_DIR.exists():
-        return
+def main(output):
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    output = Path(output)
+    staging = output.with_name("staging.db")
+    temporary = output.with_suffix(".building.db")
 
-    if not ARCHIVE.exists():
-        print("[etl] Downloading XRD source data", flush=True)
-        urllib.request.urlretrieve(DATA_URL, ARCHIVE)
+    temporary.unlink(missing_ok=True)
+    staging.unlink(missing_ok=True)
 
-    actual_hash = sha256sum(ARCHIVE)
+    print("[ETL] Building staging database", flush=True)
 
-    if actual_hash != EXPECTED_SHA256:
-        ARCHIVE.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Dataset checksum mismatch: {actual_hash}"
+    build_staging(staging)
+
+    print("[ETL] Normalizing database", flush=True)
+
+    db = duckdb.connect(str(temporary))
+
+    try:
+        db.execute("SET memory_limit = '3GB'")
+        db.execute("SET threads = 4")
+
+        db.execute(Path("schema.sql").read_text())
+
+        db.execute(
+            f"ATTACH '{staging}' AS old (READ_ONLY)"
         )
 
-    print("[etl] Dataset checksum verified", flush=True)
-    print("[etl] Extracting source data", flush=True)
+        db.execute("""
+            INSERT INTO datasets
+            SELECT * FROM old.datasets
+        """)
 
-    with zipfile.ZipFile(ARCHIVE) as zf:
-        zf.extractall(DATA_DIR)
+        db.execute("""
+            INSERT INTO patterns
+            SELECT pattern_id, dataset_id, partition,
+                   source_index, source_file
+            FROM old.patterns
+        """)
 
-    # The uploaded archive may contain the original directory hierarchy.
-    if not RAW_DIR.exists():
-        matches = [
-            path
-            for path in DATA_DIR.rglob("hodge_alwen_1")
-            if path.is_dir()
-        ]
+        db.execute("""
+            INSERT INTO phases
+            SELECT * FROM old.phases
+        """)
 
-        if len(matches) != 1:
-            raise RuntimeError(
-                "Could not uniquely locate hodge_alwen_1 after extraction"
+        for partition in [
+            "train", "val", "test", "experimental"
+        ]:
+            print(
+                f"[ETL] Normalizing {partition}",
+                flush=True,
             )
 
-        matches[0].rename(RAW_DIR)
+            db.execute("""
+                INSERT INTO pattern_points
+                SELECT
+                    p.pattern_id,
+                    generate_subscripts(p.intensities, 1) - 1,
+                    unnest(g.two_theta),
+                    unnest(p.intensities)
+                FROM old.patterns p
+                JOIN old.angular_grids g USING (grid_id)
+                WHERE p.partition = ?
+            """, [partition])
 
-def main(out):
-    ensure_raw_data()
-    files = sorted(RAW_DIR.rglob("*.json"))
+        n = db.execute(
+            "SELECT COUNT(*) FROM patterns"
+        ).fetchone()[0]
 
-    if not files:
-        raise RuntimeError(f"No JSON files found in {RAW_DIR}")
+        points = db.execute(
+            "SELECT COUNT(*) FROM pattern_points"
+        ).fetchone()[0]
 
-    print(f"[etl] Searching {len(files)} JSON files for {MAX_PATTERNS} valid patterns", flush=True)
+        assert n == 19475
+        assert points == 210160624
 
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
+        db.execute("CHECKPOINT")
 
-    # Delete the old database so every run starts cleanly.
-    Path(out).unlink(missing_ok=True)
+    finally:
+        db.close()
 
-    db = duckdb.connect(out)
+    temporary.replace(output)
+    staging.unlink()
 
-    # Create tables using schema.sql.
-    db.execute(Path("schema.sql").read_text())
-
-    pattern_rows = []
-    point_rows = []
-    phase_rows = []
-
-    for path in files:
-        with open(path) as f:
-            raw = json.load(f)
-
-        two_theta = raw["two_theta_values"]
-        intensity = raw["intensities"]
-
-        # X and Y must have the same number of points.
-        if len(two_theta) != len(intensity):
-            continue
-
-        label = parse_json_string(raw.get("label"))
-        metadata = parse_json_string(raw.get("metadata"))
-        xray = parse_json_string(label.get("xray_info"))
-
-        # Example:
-        # breitung_schweidler_1/pattern_19
-        pattern_id = f"{path.parent.name}/{path.stem}"
-
-        pattern_rows.append(
-            (
-                pattern_id,
-                path.parent.name,
-                str(path),
-                label.get("is_simulated"),
-                xray.get("primary_wavelength"),
-                xray.get("secondary_wavelength"),
-                label.get("crystallite_size"),
-                label.get("temp_in_celcius"),
-                metadata.get("institution"),
-                metadata.get("contributor_name"),
-                metadata.get("original_file_format"),
-                metadata.get("measurement_date"),
-                metadata.get("xrdpattern_version"),
-            )
-        )
-
-        for point_index, (theta, counts) in enumerate(
-            zip(two_theta, intensity)
-        ):
-            point_rows.append(
-                (
-                    pattern_id,
-                    point_index,
-                    theta,
-                    counts,
-                )
-        )
-
-        # One XRD pattern can contain multiple phases.
-        for phase_index, phase_string in enumerate(label.get("phases", [])):
-            phase = parse_json_string(phase_string)
-
-            lengths = parse_json_string(phase.get("lengths"))
-            angles = parse_json_string(phase.get("angles"))
-
-            phase_rows.append(
-                (
-                    pattern_id,
-                    phase_index,
-                    phase.get("chemical_composition"),
-                    phase.get("phase_fraction"),
-                    phase.get("spacegroup"),
-                    lengths.get("a"),
-                    lengths.get("b"),
-                    lengths.get("c"),
-                    angles.get("alpha"),
-                    angles.get("beta"),
-                    angles.get("gamma"),
-                )
-            )
-        if len(pattern_rows) % 10 == 0:
-            print(f"[etl] Processing pattern {len(pattern_rows)}", flush=True)
-
-        if len(pattern_rows) >= MAX_PATTERNS:
-            break
-    if not pattern_rows:
-        raise RuntimeError("No valid XRD patterns were found")
-
-    db.execute("BEGIN TRANSACTION")
-
-    db.executemany(
-        """
-        INSERT INTO patterns VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        )
-        """,
-        pattern_rows,
-    )
-
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        newline="",
-        suffix=".csv",
-        delete=False,
-    ) as f:
-        writer = csv.writer(f)
-        writer.writerows(point_rows)
-        points_file = f.name
-
-        db.execute(f"""
-        COPY pattern_points
-        FROM '{points_file}'
-        (FORMAT CSV)
-    """)
-
-    Path(points_file).unlink()
-    if phase_rows:
-        db.executemany(
-            """
-            INSERT INTO phases VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            )
-            """,
-            phase_rows,
-        )
-
-    db.execute("COMMIT")
-
-    print(f"[etl] Loaded {len(pattern_rows)} patterns")
-    print(f"[etl] Loaded {len(point_rows)} pattern points")
-    print(f"[etl] Loaded {len(phase_rows)} phases")
-    print(f"[etl] Database written to {out}")
-
-    db.close()
+    print("[ETL] Patterns:", n, flush=True)
+    print("[ETL] Diffraction points:", points, flush=True)
+    print("[ETL] Normalized database complete", flush=True)
 
 
 if __name__ == "__main__":

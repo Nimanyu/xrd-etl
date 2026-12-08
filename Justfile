@@ -3,12 +3,8 @@ default: pipeline
 pipeline:
     podman run --rm -v .:/work -w /work $(podman build -q .) make all
 
-check: pipeline
-    podman run --rm -v .:/work -w /work $(podman build -q .) \
-        uv run python -m mseml.check \
-        data/dataset.db \
-        data/inputs/train.safetensors \
-        data/inputs/eval.safetensors
+check:
+    podman run --rm -v .:/work -w /work $(podman build -q .) make check
 
-hpc *ARGS:
-    uv run python hpc/submit.py {{ARGS}}
+full:
+    podman run --rm -v .:/work -w /work $(podman build -q .) make full

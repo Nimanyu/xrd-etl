@@ -1,47 +1,40 @@
+CREATE TABLE datasets (
+    dataset_id VARCHAR PRIMARY KEY,
+    source_url VARCHAR NOT NULL,
+    revision VARCHAR NOT NULL,
+    is_simulated BOOLEAN NOT NULL,
+    radiation VARCHAR
+);
+
 CREATE TABLE patterns (
     pattern_id VARCHAR PRIMARY KEY,
-    source_collection VARCHAR,
-    source_file VARCHAR,
-
-    is_simulated BOOLEAN,
-    primary_wavelength DOUBLE,
-    secondary_wavelength DOUBLE,
-    crystallite_size DOUBLE,
-    temperature_c DOUBLE,
-
-    institution VARCHAR,
-    contributor_name VARCHAR,
-    original_file_format VARCHAR,
-    measurement_date VARCHAR,
-    xrdpattern_version VARCHAR
+    dataset_id VARCHAR NOT NULL REFERENCES datasets(dataset_id),
+    partition VARCHAR NOT NULL,
+    source_index INTEGER NOT NULL,
+    source_file VARCHAR NOT NULL,
+    UNIQUE (dataset_id, partition, source_index)
 );
 
 CREATE TABLE pattern_points (
-    pattern_id VARCHAR,
-    point_index INTEGER,
+    pattern_id VARCHAR NOT NULL,
+    point_index INTEGER NOT NULL,
     two_theta DOUBLE NOT NULL,
-    intensity DOUBLE NOT NULL,
-
-    PRIMARY KEY (pattern_id, point_index),
-    FOREIGN KEY (pattern_id) REFERENCES patterns(pattern_id)
+    intensity FLOAT NOT NULL
 );
 
 CREATE TABLE phases (
-    pattern_id VARCHAR,
-    phase_index INTEGER,
-
-    chemical_composition VARCHAR,
-    phase_fraction DOUBLE,
-    spacegroup INTEGER,
-
-    a DOUBLE,
-    b DOUBLE,
-    c DOUBLE,
-
-    alpha DOUBLE,
-    beta DOUBLE,
-    gamma DOUBLE,
-
-    PRIMARY KEY (pattern_id, phase_index),
-    FOREIGN KEY (pattern_id) REFERENCES patterns(pattern_id)
+    pattern_id VARCHAR REFERENCES patterns(pattern_id),
+    phase_index INTEGER NOT NULL,
+    spacegroup INTEGER NOT NULL,
+    PRIMARY KEY (pattern_id, phase_index)
 );
+
+CREATE VIEW pattern_summary AS
+SELECT
+    p.pattern_id,
+    p.dataset_id,
+    p.partition,
+    p.source_index,
+    ph.spacegroup
+FROM patterns p
+JOIN phases ph USING (pattern_id);

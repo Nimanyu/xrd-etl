@@ -6,11 +6,13 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-    "duckdb>=1.2",
+    "duckdb==2.0.1",
     "numpy",
     "torch",
     "safetensors",
     "matplotlib",
+    "umap-learn>=0.6.0",
+    "scikit-learn>=1.9.1",
 ]
 
 [tool.uv.sources]

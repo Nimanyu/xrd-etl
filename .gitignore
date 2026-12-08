@@ -8,3 +8,6 @@ figures/
 results/
 report/main.pdf
 slurm-*.out
+
+# Runtime logs
+*.log

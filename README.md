@@ -1,30 +1,150 @@
-The pipeline also converts the DuckDB database into model-ready SafeTensor files.
+# Space Group Classification of XRD Patterns
 
-Run:
+Nimanyu Joshi
+EMA 5937 — Machine Learning for Materials Science
+Model and Report Part II
+
+## Objective
+
+Classify powder X-ray diffraction patterns into five
+crystallographic space groups (14, 2, 15, 19, and 4)
+and investigate generalization from simulated to
+experimental diffraction data.
+
+## Requirements
+
+- Git
+- Just
+- Podman
+- Internet access for initial dataset and dependency downloads
+
+## Reproduce the report
+
+git clone https://github.com/Nimanyu/xrd-etl.git
+cd xrd-etl
 just
 
-This will produce:
-data/dataset.db
-data/inputs/train.safetensors
-data/inputs/eval.safetensors
+The pipeline automatically downloads and verifies the
+datasets, builds DuckDB, generates tensors, trains the
+models, evaluates predictions, generates figures, and
+compiles the report.
 
-Each SafeTensor file contains:
-	two_theta: padded 2θ values 
-	intensity: padded XRD intensities
-	mask: identifies real data (True) and padding (False)
-	group_id: identifies the original XRD pattern
-	cv_fold: cross-validation fold assignment
+Final report: report/main.pdf
 
-The dataset contains 169 XRD patterns and is split deterministically into:
-	Train: 135 patterns
-	Eval:   34 patterns
+## Datasets
 
-Splitting is performed at the pattern_id level so that all points from one XRD pattern remain in the same dataset and cannot leak between training and evaluation sets. Training patterns are also assigned deterministically to five cross-validation folds.
+SIMPOD:
+https://huggingface.co/datasets/nimanyuj/simpod-five-class
 
-Patterns have different numbers of measured points, so tensors are padded to the maximum length of 3050 points. A mask distinguishes padding from measured data.
+Pinned revision:
+9a991c45368d7a49edc2f0c0ae69827d23a03d8c
 
-To validate the generated files, run:
+Experimental RRUFF:
+https://github.com/AGI-init/XRDs
+
+Pinned revision:
+94ab78472f014a43489c928c692823d7b8d179d5
+
+SIMPOD uses a custom stratified split of the original
+Structures_Test.csv file, not the original benchmark split.
+
+| Partition | Dataset | Patterns |
+|---|---|---:|
+| Training | SIMPOD | 13438 |
+| Validation | SIMPOD | 2878 |
+| Test | SIMPOD | 2885 |
+| Experimental test | RRUFF | 274 |
+| Total | | 19475 |
+
+Experimental RRUFF data are not used for model training
+or checkpoint selection.
+
+## Database
+
+The final DuckDB database contains four physical tables:
+
+- datasets: source and provenance
+- patterns: pattern identifiers and partitions
+- pattern_points: diffraction angles and intensities
+- phases: crystallographic labels
+
+The database contains 19,475 patterns and 210,160,624
+diffraction points.
+
+A temporary array-based staging database is used for
+efficient ingestion and is deleted after normalization.
+
+Diffraction points have a logical composite key consisting
+of pattern_id and point_index. Key uniqueness and
+referential integrity are checked explicitly.
+
+## Preprocessing
+
+Experimental patterns are interpolated onto the nominal
+SIMPOD angular grid. Average pooling reduces the final
+CNN input to 1,353 intensity values per pattern.
+
+Patterns are normalized by their maximum intensity.
+
+The original dataset partitions are preserved.
+
+## Models and analysis
+
+The default pipeline includes:
+
+- CNN architecture exploration
+- Regularized CNN
+- Majority-class negative control
+- Trained synthetic positive-control MLP
+- Simulated and experimental test evaluations
+- Confusion matrices and learning curves
+- PCA and UMAP visualizations
+
+Earlier MLP and architecture exploration experiments can
+be reproduced using just full.
+
+## Repository structure
+
+schema.sql          Final database schema
+Makefile            Pipeline dependencies
+Justfile            Container execution commands
+Containerfile       Reproducible software environment
+uv.lock             Locked Python dependencies
+src/mseml/          ETL, tensors, models and analysis
+scripts/            Dataset and experiment implementations
+report/             Typst report source and bibliography
+
+## Validation
+
+Run:
+
 just check
 
-The check verifies that the SafeTensor files load correctly, tensor dimensions agree, train and evaluation groups do not overlap, cross-validation assignments are valid, and all database patterns are accounted for.
-Repeated generation produces identical SafeTensor files.
+The validation checks database completeness, diffraction
+point uniqueness, referential integrity, tensor dimensions,
+finite values, class labels and partition separation.
+
+Pattern-level separation does not guarantee independence
+between related crystal structures.
+
+## Generated outputs
+
+data/dataset.db
+data/inputs/
+results/results.json
+results/
+report/main.pdf
+
+Generated databases, tensors, checkpoints and figures
+are not committed to Git.
+
+## Limitations
+
+The models achieve only marginal accuracy improvements
+over the majority-class baseline. Experimental
+generalization remains limited.
+
+The nominal SIMPOD angular calibration and structural
+independence between dataset partitions remain unverified.
+
+See the generated report for a detailed discussion.

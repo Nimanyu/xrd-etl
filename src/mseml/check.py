@@ -1,87 +1,111 @@
-import sys
+from pathlib import Path
 
 import duckdb
 import torch
 from safetensors.torch import load_file
 
+EXPECTED = {
+    "train": 13438,
+    "val": 2878,
+    "test": 2885,
+    "experimental": 274,
+}
 
-def main(db_path, train_path, eval_path):
-    train = load_file(train_path)
-    eval_data = load_file(eval_path)
 
-    required = {
-        "two_theta",
-        "intensity",
-        "mask",
-        "group_id",
-        "cv_fold",
-    }
+def main():
 
-    if set(train) != required:
-        raise RuntimeError(f"Unexpected train tensors: {set(train)}")
+    db = duckdb.connect(
+        "data/dataset.db",
+        read_only=True,
+    )
 
-    if set(eval_data) != required:
-        raise RuntimeError(f"Unexpected eval tensors: {set(eval_data)}")
+    db.execute("SET memory_limit = '3GB'")
 
-    # Tensor dimensions must agree.
-    for data, name in [(train, "train"), (eval_data, "eval")]:
-        if data["two_theta"].shape != data["intensity"].shape:
-            raise RuntimeError(f"{name}: two_theta/intensity shape mismatch")
+    counts = dict(db.execute("""
+        SELECT partition, COUNT(*)
+        FROM patterns
+        GROUP BY partition
+    """).fetchall())
 
-        if data["mask"].shape != data["intensity"].shape:
-            raise RuntimeError(f"{name}: mask shape mismatch")
+    assert counts == EXPECTED
 
-        if len(data["group_id"]) != len(data["intensity"]):
-            raise RuntimeError(f"{name}: group count mismatch")
+    n_points = db.execute("""
+        SELECT COUNT(*) FROM pattern_points
+    """).fetchone()[0]
 
-        if len(data["cv_fold"]) != len(data["intensity"]):
-            raise RuntimeError(f"{name}: fold count mismatch")
+    assert n_points == 210160624
 
-    # No train/eval group leakage.
-    train_groups = set(train["group_id"].tolist())
-    eval_groups = set(eval_data["group_id"].tolist())
+    n_phases = db.execute("""
+        SELECT COUNT(*) FROM phases
+    """).fetchone()[0]
 
-    overlap = train_groups & eval_groups
+    assert n_phases == 19475
 
-    if overlap:
-        raise RuntimeError(
-            f"Train/eval leakage detected: {sorted(overlap)}"
+    print("[check] Database counts PASS", flush=True)
+
+    invalid = db.execute("""
+        SELECT COUNT(*)
+        FROM (
+            SELECT pattern_id
+            FROM pattern_points
+            GROUP BY pattern_id
+            HAVING COUNT(*) != COUNT(DISTINCT point_index)
         )
+    """).fetchone()[0]
 
-    # Evaluation samples must not belong to CV folds.
-    if not torch.all(eval_data["cv_fold"] == -1):
-        raise RuntimeError("Evaluation samples have CV fold assignments")
+    assert invalid == 0
 
-    # Training folds must be 0-4.
-    if not torch.all(
-        (train["cv_fold"] >= 0) & (train["cv_fold"] < 5)
-    ):
-        raise RuntimeError("Invalid training CV fold")
+    print("[check] Diffraction-point key uniqueness PASS", flush=True)
 
-    # Every database pattern should appear exactly once.
-    db = duckdb.connect(db_path, read_only=True)
+    orphan_points = db.execute("""
+        SELECT COUNT(*)
+        FROM pattern_points pp
+        ANTI JOIN patterns p USING (pattern_id)
+    """).fetchone()[0]
 
-    n_patterns = db.execute(
-        "SELECT COUNT(*) FROM patterns"
-    ).fetchone()[0]
+    assert orphan_points == 0
+
+    print("[check] Referential integrity PASS", flush=True)
 
     db.close()
 
-    n_tensor_patterns = len(train_groups) + len(eval_groups)
+    all_groups = set()
 
-    if n_tensor_patterns != n_patterns:
-        raise RuntimeError(
-            f"Database contains {n_patterns} patterns, "
-            f"but tensors contain {n_tensor_patterns}"
+    for partition, n in EXPECTED.items():
+
+        path = Path("data/inputs") / (
+            f"{partition}.safetensors"
         )
 
-    print("[check] SafeTensor files load correctly")
-    print("[check] Tensor shapes are consistent")
-    print("[check] No train/eval group leakage")
-    print("[check] Cross-validation folds are valid")
-    print(f"[check] All {n_patterns} patterns accounted for")
-    print("[check] PASS")
+        data = load_file(str(path))
+
+        assert data["intensity"].shape == (n, 1353)
+        assert data["two_theta"].shape == (n, 1353)
+        assert data["mask"].shape == (n, 1353)
+        assert data["label"].shape == (n,)
+
+        assert torch.isfinite(data["intensity"]).all()
+        assert torch.isfinite(data["two_theta"]).all()
+
+        assert torch.all(
+            (data["label"] >= 0)
+            & (data["label"] < 5)
+        )
+
+        groups = set(data["group_id"].tolist())
+
+        assert len(groups) == n
+        assert not (all_groups & groups)
+
+        all_groups.update(groups)
+
+        print(f"[check] {partition}: PASS", flush=True)
+
+    assert len(all_groups) == 19475
+
+    print("[check] No pattern-ID overlap between partitions")
+    print("[check] ALL CHECKS PASSED")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3])
+    main()
