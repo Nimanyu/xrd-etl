@@ -218,7 +218,7 @@ def fetch_rruff():
 
 if __name__ == "__main__":
 
-    DATA.mkdir(exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
 
     fetch_simpod()
     fetch_rruff()
