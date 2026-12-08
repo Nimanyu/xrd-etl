@@ -8,7 +8,7 @@ data/source/.ready: scripts/fetch_data.py scripts/simpod.SHA256SUMS
 	touch $@
 
 # Build normalized DuckDB.
-data/dataset.db: data/source/.ready schema.sql src/mseml/etl.py src/mseml/etl_staging.py scripts/schema_staging.sql
+data/dataset.db: data/source/.ready schema.sql src/mseml/etl.py src/mseml/etl_staging.py scripts/schema_staging.sql resources/simpod_theta.npy
 	uv run --locked python -u -m mseml.etl $@
 
 # Generate database-derived model inputs.

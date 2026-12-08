@@ -1,8 +1,12 @@
+import sys
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import torch
+
 from safetensors.torch import load_file
+from mseml.etl import validate
 
 EXPECTED = {
     "train": 13438,
@@ -11,85 +15,116 @@ EXPECTED = {
     "experimental": 274,
 }
 
+GROUPED_EXPECTED = {
+    "train": 13443,
+    "val": 2878,
+    "test": 2880,
+    "experimental": 274,
+}
 
-def main():
+
+def main(
+    db_path="data/dataset.db",
+    input_dir="data/inputs",
+):
+    torch.set_num_threads(8)
 
     db = duckdb.connect(
-        "data/dataset.db",
+        db_path,
         read_only=True,
     )
 
-    db.execute("SET memory_limit = '3GB'")
+    try:
+        db.execute("SET memory_limit = '12GB'")
+        db.execute("SET threads = 8")
 
-    counts = dict(db.execute("""
-        SELECT partition, COUNT(*)
-        FROM patterns
-        GROUP BY partition
-    """).fetchall())
+        validate(db)
 
-    assert counts == EXPECTED
+        datasets = dict(db.execute("""
+            SELECT dataset_id, is_simulated
+            FROM datasets
+        """).fetchall())
 
-    n_points = db.execute("""
-        SELECT COUNT(*) FROM pattern_points
-    """).fetchone()[0]
+        assert datasets == {
+            "simpod": True,
+            "rruff": False,
+        }
 
-    assert n_points == 210160624
+        print("[check] Dataset provenance PASS")
 
-    n_phases = db.execute("""
-        SELECT COUNT(*) FROM phases
-    """).fetchone()[0]
+        theta = np.asarray([
+            row[0]
+            for row in db.execute("""
+                SELECT two_theta
+                FROM grid_points
+                WHERE grid_id = 'simpod_q'
+                ORDER BY point_index
+            """).fetchall()
+        ])
 
-    assert n_phases == 19475
+        assert theta.shape == (10824,)
 
-    print("[check] Database counts PASS", flush=True)
+        grouped_counts = dict(db.execute("""
+            SELECT partition, COUNT(*)
+            FROM splits
+            WHERE split_name = 'hash_grouped_split'
+            GROUP BY partition
+        """).fetchall())
 
-    invalid = db.execute("""
-        SELECT COUNT(*)
-        FROM (
-            SELECT pattern_id
-            FROM pattern_points
-            GROUP BY pattern_id
-            HAVING COUNT(*) != COUNT(DISTINCT point_index)
-        )
-    """).fetchone()[0]
+        if grouped_counts:
+            assert grouped_counts == GROUPED_EXPECTED
+            print("[check] Grouped assignments PASS")
+        else:
+            print(
+                "[check] WARNING: "
+                "Grouped assignments not installed"
+            )
 
-    assert invalid == 0
+    finally:
+        db.close()
 
-    print("[check] Diffraction-point key uniqueness PASS", flush=True)
+    expected_theta = torch.from_numpy(
+        theta.reshape(-1, 8)
+        .mean(axis=1)
+        .astype(np.float32)
+    )
 
-    orphan_points = db.execute("""
-        SELECT COUNT(*)
-        FROM pattern_points pp
-        ANTI JOIN patterns p USING (pattern_id)
-    """).fetchone()[0]
-
-    assert orphan_points == 0
-
-    print("[check] Referential integrity PASS", flush=True)
-
-    db.close()
+    input_dir = Path(input_dir)
 
     all_groups = set()
 
     for partition, n in EXPECTED.items():
 
-        path = Path("data/inputs") / (
+        data = load_file(str(
+            input_dir /
             f"{partition}.safetensors"
+        ))
+
+        X = data["intensity"]
+        angles = data["two_theta"]
+        labels = data["label"]
+
+        assert X.shape == (n, 1353)
+        assert angles.shape == X.shape
+        assert data["mask"].shape == X.shape
+        assert labels.shape == (n,)
+
+        assert torch.isfinite(X).all()
+        assert torch.isfinite(angles).all()
+
+        assert torch.equal(
+            angles,
+            expected_theta.expand_as(angles)
         )
 
-        data = load_file(str(path))
-
-        assert data["intensity"].shape == (n, 1353)
-        assert data["two_theta"].shape == (n, 1353)
-        assert data["mask"].shape == (n, 1353)
-        assert data["label"].shape == (n,)
-
-        assert torch.isfinite(data["intensity"]).all()
-        assert torch.isfinite(data["two_theta"]).all()
-
         assert torch.all(
-            (data["label"] >= 0)
-            & (data["label"] < 5)
+            (labels >= 0) & (labels < 5)
+        )
+
+        assert torch.allclose(
+            X.max(dim=1).values,
+            torch.ones(n),
+            atol=1e-6,
         )
 
         groups = set(data["group_id"].tolist())
@@ -99,13 +134,15 @@ def main():
 
         all_groups.update(groups)
 
-        print(f"[check] {partition}: PASS", flush=True)
+        print(f"[check] {partition} tensors PASS")
 
     assert len(all_groups) == 19475
 
-    print("[check] No pattern-ID overlap between partitions")
+    print("[check] Correct angular coordinates PASS")
+    print("[check] Unique row identifiers PASS")
+    print("[check] Structural independence unverified")
     print("[check] ALL CHECKS PASSED")
 
 
 if __name__ == "__main__":
-    main()
+    main(*sys.argv[1:])

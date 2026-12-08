@@ -40,7 +40,7 @@ def extract_partition(db, partition, n_features):
         """
         SELECT COUNT(*)
         FROM patterns
-        WHERE partition = ?
+        WHERE partition = ? AND spacegroup IS NOT NULL
         """,
         [partition],
     ).fetchone()[0]
@@ -54,13 +54,12 @@ def extract_partition(db, partition, n_features):
             p.pattern_id,
             (
         SELECT list(pp.intensity ORDER BY pp.point_index)
-        FROM pattern_points pp
+        FROM intensity_points pp
         WHERE pp.pattern_id = p.pattern_id
     ),
-            ph.spacegroup
+            p.spacegroup
         FROM patterns p
-        JOIN phases ph USING (pattern_id)
-        WHERE p.partition = ?
+        WHERE p.partition = ? AND p.spacegroup IS NOT NULL
         ORDER BY CASE WHEN p.dataset_id = 'rruff' THEN p.source_file ELSE p.pattern_id END
         """,
         [partition],
@@ -196,7 +195,7 @@ def export_safetensors(
             "class_to_space_group": json.dumps(
                 dict(enumerate(SPACE_GROUPS))
             ),
-            "angular_grid": "nominal SIMPOD pooled grid",
+            "angular_grid": "SIMPOD 3.0.0 uniform-Q pooled grid",
         },
     )
 
@@ -233,8 +232,30 @@ def main(db_path, output_dir):
     [os.environ.get("XRD_DB_MEMORY", "3GB")]
 )
 
-    theta_simpod = np.linspace(5, 90, 10824)
-    theta_rruff = 5 + np.arange(8500) * 0.01
+    def load_grid(grid_id):
+        rows = db.execute(
+            """
+            SELECT two_theta
+            FROM grid_points
+            WHERE grid_id = ?
+            ORDER BY point_index
+            """,
+            [grid_id],
+        ).fetchall()
+
+        return np.asarray(
+            [row[0] for row in rows],
+            dtype=np.float64,
+        )
+
+    theta_simpod = load_grid("simpod_q")
+    theta_rruff = load_grid("rruff_nominal")
+
+    assert theta_simpod.shape == (10824,)
+    assert theta_rruff.shape == (8500,)
+
+    assert np.all(np.diff(theta_simpod) > 0)
+    assert np.all(np.diff(theta_rruff) > 0)
 
     theta_pooled = theta_simpod.reshape(
         -1, DOWNSAMPLE_FACTOR
@@ -353,7 +374,7 @@ def main(db_path, output_dir):
         ),
         "downsampling_factor": DOWNSAMPLE_FACTOR,
         "normalization": "per-pattern maximum",
-        "target_grid": "nominal uniform SIMPOD grid",
+        "target_grid": "Reconstructed Dans_Diffraction 3.0.0 uniform-Q grid",
         "interpolation": "linear with endpoint fill",
         "pattern_ids": ids,
     }
