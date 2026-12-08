@@ -1,4 +1,4 @@
-
+import os
 import json
 import sys
 from pathlib import Path
@@ -228,7 +228,10 @@ def main(db_path, output_dir):
         read_only=True,
     )
 
-    db.execute("SET memory_limit = '3GB'")
+    db.execute(
+    "SET memory_limit = ?",
+    [os.environ.get("XRD_DB_MEMORY", "3GB")]
+)
 
     theta_simpod = np.linspace(5, 90, 10824)
     theta_rruff = 5 + np.arange(8500) * 0.01
