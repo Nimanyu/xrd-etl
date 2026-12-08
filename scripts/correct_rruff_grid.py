@@ -59,10 +59,10 @@ old_X = np.load("data/rruff_prepared/X_test.npy")
 old_y = np.load("data/rruff_prepared/y_test.npy")
 
 assert np.array_equal(y, old_y)
-assert np.array_equal(X_original, old_X), \
-    "Original preprocessing reproduction failed"
+assert np.array_equal(X_corrected, old_X), \
+    "Corrected database preprocessing reproduction failed"
 
-print("Original preprocessing reproduction: PASS")
+print("Corrected database preprocessing reproduction: PASS")
 
 assert X_corrected.shape == (274, 1353)
 assert np.isfinite(X_corrected).all()
